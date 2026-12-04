@@ -1,0 +1,8 @@
+.superpowers/
+data/
+__pycache__/
+*.pth
+*.ckpt
+runs/
+.env
+*.egg-info/
