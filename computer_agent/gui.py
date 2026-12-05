@@ -676,6 +676,10 @@ class AgentGUI:
         """Get the game identifier — ROM path if set, otherwise built-in game name."""
         rom = self.nes_rom_var.get().strip()
         if rom and Path(rom).exists() and Path(rom).suffix.lower() == ".nes":
+            ok, msg = NESEnv.check_rom_compatibility(rom)
+            if not ok:
+                messagebox.showerror("Incompatible ROM", msg)
+                return None
             return rom
         game = self.nes_game_var.get()
         if game:
@@ -688,7 +692,13 @@ class AgentGUI:
         )
         if path:
             self.nes_rom_var.set(path)
+            ok, msg = NESEnv.check_rom_compatibility(path)
             self._nes_log_msg(f"ROM selected: {Path(path).name}")
+            if ok:
+                self._nes_log_msg(f"  {msg}")
+            else:
+                self._nes_log_msg(f"  WARNING: {msg}")
+                messagebox.showwarning("ROM Compatibility", msg)
 
     def _refresh_nes_games(self) -> None:
         games = NESEnv.list_games()

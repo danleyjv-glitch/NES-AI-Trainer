@@ -129,9 +129,48 @@ class NESEnv:
         self._action_space_n: int = 0
         self._is_custom_rom = False
 
+    # nes-py supports these mappers (NROM and a few others)
+    SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 9, 10, 11}
+
     @staticmethod
     def is_rom_file(path: str) -> bool:
         return Path(path).suffix.lower() == ".nes" and Path(path).exists()
+
+    @staticmethod
+    def get_rom_mapper(path: str) -> int | None:
+        """Read the mapper number from an iNES ROM header."""
+        try:
+            with open(path, "rb") as f:
+                header = f.read(16)
+            if header[:4] != b"NES\x1a":
+                return None
+            mapper = (header[6] >> 4) | (header[7] & 0xF0)
+            return mapper
+        except Exception:
+            return None
+
+    @staticmethod
+    def check_rom_compatibility(path: str) -> tuple[bool, str]:
+        """Check if a ROM file is compatible with nes-py.
+
+        Returns (is_compatible, message).
+        """
+        p = Path(path)
+        if not p.exists():
+            return False, f"ROM file not found: {path}"
+        if p.suffix.lower() != ".nes":
+            return False, "File must be a .nes ROM"
+
+        mapper = NESEnv.get_rom_mapper(path)
+        if mapper is None:
+            return False, "Could not read ROM header (invalid iNES format)"
+        if mapper not in NESEnv.SUPPORTED_MAPPERS:
+            return False, (
+                f"ROM uses mapper {mapper} which nes-py does not support. "
+                f"Supported mappers: {sorted(NESEnv.SUPPORTED_MAPPERS)}. "
+                f"Use the built-in Mario games, or a ROM with mapper 0 (NROM)."
+            )
+        return True, f"ROM OK (mapper {mapper})"
 
     def start(self) -> NESObservation:
         if self.is_rom_file(self.game):
