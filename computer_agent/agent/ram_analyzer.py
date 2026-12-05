@@ -395,6 +395,10 @@ class RamAnalyzer:
             return False
         meta = json.loads((d / "analyzer.json").read_text())
         with np.load(d / "analyzer.npz") as z:
+            # A save from an older analyzer version lacks newer statistics: re-learn instead.
+            needed = set(self._ARRAYS) | {"carry_keys", "carry_vals", "wrap_n"}
+            if not needed <= set(z.files) or not set(self._META) <= set(meta):
+                return False
             for k in self._ARRAYS:
                 setattr(self, k, z[k].copy())
             self.carry_hits = {int(k): v.copy() for k, v in zip(z["carry_keys"], z["carry_vals"])}

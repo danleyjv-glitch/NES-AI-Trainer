@@ -151,3 +151,14 @@ def test_save_load_roundtrip(tmp_path):
     assert loaded.load(tmp_path)
     assert loaded.describe() == an.describe()
     assert np.array_equal(loaded.seen, an.seen)
+
+
+def test_save_from_older_version_is_ignored_not_crashing(tmp_path):
+    import numpy as np
+    from computer_agent.agent.ram_analyzer import RamAnalyzer
+    an = RamAnalyzer(max_envs=1)
+    an.save(tmp_path)
+    with np.load(tmp_path / "analyzer.npz") as z:
+        old = {k: z[k] for k in z.files if k != "inc_calm"}
+    np.savez_compressed(tmp_path / "analyzer.npz", **old)
+    assert RamAnalyzer(max_envs=1).load(tmp_path) is False
