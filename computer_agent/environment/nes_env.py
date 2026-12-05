@@ -115,6 +115,8 @@ AVAILABLE_GAMES: dict[str, str] = {
 
 
 class NESEnv:
+    """NES environment supporting both bundled Mario games and arbitrary ROM files."""
+
     def __init__(self, game: str = "SuperMarioBros", movement: str = "simple") -> None:
         if not _HAS_NES:
             raise ImportError(
@@ -125,8 +127,24 @@ class NESEnv:
         self.movement = movement
         self._env = None
         self._action_space_n: int = 0
+        self._is_custom_rom = False
+
+    @staticmethod
+    def is_rom_file(path: str) -> bool:
+        return Path(path).suffix.lower() == ".nes" and Path(path).exists()
 
     def start(self) -> NESObservation:
+        if self.is_rom_file(self.game):
+            self._start_custom_rom()
+        else:
+            self._start_bundled_game()
+
+        result = self._env.reset()
+        obs = result[0] if isinstance(result, tuple) else result
+        frame = preprocess_nes_frame(obs)
+        return NESObservation(frame=frame, reward=0.0, done=False, info={})
+
+    def _start_bundled_game(self) -> None:
         env_id = AVAILABLE_GAMES.get(self.game, self.game)
         env = gym_super_mario_bros.make(env_id, render_mode=None, apply_api_compatibility=True)
 
@@ -139,11 +157,41 @@ class NESEnv:
 
         self._env = JoypadSpace(env, movements)
         self._action_space_n = self._env.action_space.n
+        self._is_custom_rom = False
 
-        result = self._env.reset()
-        obs = result[0] if isinstance(result, tuple) else result
-        frame = preprocess_nes_frame(obs)
-        return NESObservation(frame=frame, reward=0.0, done=False, info={})
+    def _start_custom_rom(self) -> None:
+        from nes_py import NESEnv as NESPyEnv
+
+        class _CustomROMEnv(NESPyEnv):
+            def __init__(self, rom_path: str) -> None:
+                super().__init__(rom_path)
+
+            def _did_reset(self) -> None:
+                pass
+
+            def _did_step(self, done: bool) -> None:
+                pass
+
+            def _get_reward(self) -> float:
+                return 0.0
+
+            def _get_done(self) -> bool:
+                return False
+
+            def _get_info(self) -> dict:
+                return {}
+
+        raw_env = _CustomROMEnv(self.game)
+        if self.movement == "right_only":
+            movements = RIGHT_ONLY
+        elif self.movement == "complex":
+            movements = COMPLEX_MOVEMENT
+        else:
+            movements = SIMPLE_MOVEMENT
+
+        self._env = JoypadSpace(raw_env, movements)
+        self._action_space_n = self._env.action_space.n
+        self._is_custom_rom = True
 
     def step(self, action: int | NESButton) -> NESObservation:
         assert self._env is not None, "Call start() first"
@@ -164,6 +212,19 @@ class NESEnv:
         return NESObservation(
             frame=frame, reward=reward, done=done, info=info if isinstance(info, dict) else {}
         )
+
+    def get_raw_frame(self) -> np.ndarray | None:
+        """Return the current raw RGB frame (H, W, 3) uint8 for display."""
+        if self._env is None:
+            return None
+        try:
+            if hasattr(self._env, "screen"):
+                return self._env.screen
+            if hasattr(self._env, "unwrapped") and hasattr(self._env.unwrapped, "screen"):
+                return self._env.unwrapped.screen
+        except Exception:
+            pass
+        return None
 
     @property
     def action_space_size(self) -> int:

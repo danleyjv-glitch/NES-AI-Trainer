@@ -18,10 +18,10 @@ from computer_agent.training.recorder import DemonstrationRecorder
 from computer_agent.training.dataset import DemonstrationDataset
 from computer_agent.training.trainer import SupervisedTrainer
 from computer_agent.agent.nes_model import NESVisionModel
-from computer_agent.environment.nes_env import NESButton, NESEnv, NUM_NES_ACTIONS
-from computer_agent.training.nes_data import NESEpisode, save_episode, record_random_episodes
-from computer_agent.training.nes_trainer import NESSupervisedTrainer, NESRLTrainer
-from computer_agent.training.nes_data import NESDataset
+from computer_agent.environment.nes_env import NESButton, NESEnv, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
+from computer_agent.training.nes_data import NESEpisode, save_episode, record_random_episodes, NESDataset
+from computer_agent.training.nes_trainer import NESRLTrainer
+from computer_agent.self_play import SelfPlayLoop
 
 
 class AgentGUI:
@@ -35,7 +35,7 @@ class AgentGUI:
             self.config, confirm_callback=self._confirm_command
         )
         self.model = VisionActionTransformer()
-        self.nes_model = NESVisionModel()
+        self.nes_model = NESVisionModel(use_curiosity=True)
         self.recorder: DemonstrationRecorder | None = None
         self._running = False
         self._recording = False
@@ -233,64 +233,50 @@ class AgentGUI:
 
         row1b = ttk.Frame(sel_frame)
         row1b.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row1b, text="Game:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row1b, text="Built-in game:").pack(side=tk.LEFT, padx=(0, 4))
         self.nes_game_var = tk.StringVar()
         self.nes_game_combo = ttk.Combobox(row1b, textvariable=self.nes_game_var, width=35, state="readonly")
         self.nes_game_combo.pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(row1b, text="Refresh Games", command=self._refresh_nes_games).pack(side=tk.LEFT)
 
-        # Data generation
-        data_frame = ttk.LabelFrame(tab, text="Training Data")
-        data_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
+        # Play / Watch section
+        play_frame = ttk.LabelFrame(tab, text="Watch AI Play")
+        play_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
 
-        row2 = ttk.Frame(data_frame)
-        row2.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Label(row2, text="Episodes:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_episodes_var = tk.IntVar(value=10)
-        ttk.Spinbox(row2, from_=1, to=1000, textvariable=self.nes_episodes_var, width=6).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Label(row2, text="Max steps:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_max_steps_var = tk.IntVar(value=2000)
-        ttk.Spinbox(row2, from_=100, to=50000, textvariable=self.nes_max_steps_var, width=8).pack(side=tk.LEFT)
+        play_row = ttk.Frame(play_frame)
+        play_row.pack(fill=tk.X, padx=8, pady=8)
+        self.nes_watch_btn = ttk.Button(play_row, text="Watch AI Play", command=self._nes_watch_play)
+        self.nes_watch_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.nes_selfplay_btn = ttk.Button(play_row, text="Self-Play Train", command=self._nes_self_play_train)
+        self.nes_selfplay_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.nes_stop_play_btn = ttk.Button(play_row, text="Stop", command=self._nes_stop_play, state=tk.DISABLED)
+        self.nes_stop_play_btn.pack(side=tk.LEFT)
 
-        row2b = ttk.Frame(data_frame)
-        row2b.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row2b, text="Save to:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_data_dir_var = tk.StringVar(
-            value=str(Path(__file__).resolve().parent.parent / "training_data" / "nes")
-        )
-        ttk.Entry(row2b, textvariable=self.nes_data_dir_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        ttk.Button(row2b, text="Browse", command=self._browse_nes_data_dir).pack(side=tk.LEFT)
-
-        btn_row = ttk.Frame(data_frame)
-        btn_row.pack(fill=tk.X, padx=8, pady=(0, 8))
-        self.nes_gen_btn = ttk.Button(btn_row, text="Generate Random Data", command=self._nes_generate_data)
-        self.nes_gen_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.nes_gen_label = ttk.Label(btn_row, text="", style="Status.TLabel")
-        self.nes_gen_label.pack(side=tk.LEFT)
+        play_row2 = ttk.Frame(play_frame)
+        play_row2.pack(fill=tk.X, padx=8, pady=(0, 8))
+        ttk.Label(play_row2, text="Iterations:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_selfplay_iters_var = tk.IntVar(value=100)
+        ttk.Spinbox(play_row2, from_=10, to=100000, textvariable=self.nes_selfplay_iters_var, width=8).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(play_row2, text="Curiosity:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_curiosity_var = tk.StringVar(value="0.2")
+        ttk.Entry(play_row2, textvariable=self.nes_curiosity_var, width=6).pack(side=tk.LEFT)
 
         # Training
-        train_frame = ttk.LabelFrame(tab, text="Train NES Model")
+        train_frame = ttk.LabelFrame(tab, text="RL Training (PPO + Curiosity)")
         train_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
 
-        row3 = ttk.Frame(train_frame)
-        row3.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Label(row3, text="Mode:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_train_mode_var = tk.StringVar(value="supervised")
-        ttk.Radiobutton(row3, text="Supervised", variable=self.nes_train_mode_var, value="supervised").pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Radiobutton(row3, text="RL (PPO)", variable=self.nes_train_mode_var, value="rl").pack(side=tk.LEFT)
-
         row3b = ttk.Frame(train_frame)
-        row3b.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row3b, text="Epochs/Iters:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_epochs_var = tk.IntVar(value=50)
+        row3b.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Label(row3b, text="Iterations:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_epochs_var = tk.IntVar(value=100)
         ttk.Spinbox(row3b, from_=1, to=10000, textvariable=self.nes_epochs_var, width=6).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(row3b, text="LR:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_lr_var = tk.StringVar(value="3e-4")
+        self.nes_lr_var = tk.StringVar(value="2.5e-4")
         ttk.Entry(row3b, textvariable=self.nes_lr_var, width=10).pack(side=tk.LEFT)
 
         btn_row2 = ttk.Frame(train_frame)
         btn_row2.pack(fill=tk.X, padx=8, pady=(0, 8))
-        self.nes_train_btn = ttk.Button(btn_row2, text="Start Training", command=self._nes_start_training)
+        self.nes_train_btn = ttk.Button(btn_row2, text="Start RL Training", command=self._nes_start_training)
         self.nes_train_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.nes_stop_train_btn = ttk.Button(btn_row2, text="Stop", command=self._nes_stop_training, state=tk.DISABLED)
         self.nes_stop_train_btn.pack(side=tk.LEFT)
@@ -302,8 +288,8 @@ class AgentGUI:
         nes_params = sum(p.numel() for p in self.nes_model.parameters())
         row3c = ttk.Frame(train_frame)
         row3c.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row3c, text=f"NES Model: {nes_params:,} params", style="Status.TLabel").pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Button(row3c, text="Load NES Checkpoint", command=self._load_nes_checkpoint).pack(side=tk.LEFT)
+        ttk.Label(row3c, text=f"NES Model: {nes_params:,} params (Nature CNN + ICM)", style="Status.TLabel").pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(row3c, text="Load Checkpoint", command=self._load_nes_checkpoint).pack(side=tk.LEFT)
 
         # Log
         self.nes_log = scrolledtext.ScrolledText(
@@ -686,6 +672,16 @@ class AgentGUI:
         self.nes_log.see(tk.END)
         self.nes_log.configure(state=tk.DISABLED)
 
+    def _get_selected_game(self) -> str | None:
+        """Get the game identifier — ROM path if set, otherwise built-in game name."""
+        rom = self.nes_rom_var.get().strip()
+        if rom and Path(rom).exists() and Path(rom).suffix.lower() == ".nes":
+            return rom
+        game = self.nes_game_var.get()
+        if game:
+            return game
+        return None
+
     def _browse_nes_rom(self) -> None:
         path = filedialog.askopenfilename(
             filetypes=[("NES ROM", "*.nes"), ("All Files", "*.*")]
@@ -693,7 +689,6 @@ class AgentGUI:
         if path:
             self.nes_rom_var.set(path)
             self._nes_log_msg(f"ROM selected: {Path(path).name}")
-            self._nes_log_msg("Note: Custom ROM support requires stable-retro. Using built-in Super Mario Bros games.")
 
     def _refresh_nes_games(self) -> None:
         games = NESEnv.list_games()
@@ -702,65 +697,98 @@ class AgentGUI:
             self.nes_game_combo.current(0)
         self._nes_log_msg(f"Found {len(games)} games available")
 
-    def _browse_nes_data_dir(self) -> None:
-        d = filedialog.askdirectory()
-        if d:
-            self.nes_data_dir_var.set(d)
 
-    def _nes_generate_data(self) -> None:
-        game = self.nes_game_var.get()
+    def _nes_watch_play(self) -> None:
+        game = self._get_selected_game()
         if not game:
-            messagebox.showwarning("No Game", "Select a game first.")
+            messagebox.showwarning("No Game", "Select a game or load a ROM first.")
             return
 
-        num_eps = self.nes_episodes_var.get()
-        max_steps = self.nes_max_steps_var.get()
-        save_dir = Path(self.nes_data_dir_var.get())
-        save_dir.mkdir(parents=True, exist_ok=True)
+        self._nes_playing = True
+        self.nes_watch_btn.configure(state=tk.DISABLED)
+        self.nes_selfplay_btn.configure(state=tk.DISABLED)
+        self.nes_stop_play_btn.configure(state=tk.NORMAL)
+        self._set_status(f"Watching AI play: {game}")
+        self._nes_log_msg(f"Opening live viewer for {game}...")
 
-        self.nes_gen_btn.configure(state=tk.DISABLED)
-        self.nes_gen_label.configure(text="Generating...")
-        self._nes_log_msg(f"Generating {num_eps} random episodes for {game}...")
-
-        def _generate() -> None:
+        def _play() -> None:
             try:
-                episodes = record_random_episodes(
-                    game, num_episodes=num_eps, max_steps=max_steps
-                )
-                for i, ep in enumerate(episodes):
-                    save_episode(ep, save_dir, game=game, episode_idx=i)
-                    self.root.after(0, self._nes_log_msg,
-                        f"  Episode {i+1}/{num_eps}: {len(ep)} steps, reward={ep.total_reward:.1f}")
-
-                self.root.after(0, self._nes_log_msg,
-                    f"Done! Saved {num_eps} episodes to {save_dir}")
-                self.root.after(0, lambda: self.nes_gen_label.configure(text=f"{num_eps} episodes saved"))
+                from computer_agent.viewer import NESViewer
+                viewer = NESViewer(self.nes_model, game=game)
+                self._nes_viewer = viewer
+                viewer.run()
             except Exception as e:
-                self.root.after(0, self._nes_log_msg, f"Error: {e}")
-                self.root.after(0, lambda: self.nes_gen_label.configure(text="Error"))
+                self.root.after(0, self._nes_log_msg, f"Viewer error: {e}")
             finally:
-                self.root.after(0, lambda: self.nes_gen_btn.configure(state=tk.NORMAL))
+                self.root.after(0, self._nes_play_done)
 
-        threading.Thread(target=_generate, daemon=True).start()
+        threading.Thread(target=_play, daemon=True).start()
+
+    def _nes_self_play_train(self) -> None:
+        game = self._get_selected_game()
+        if not game:
+            messagebox.showwarning("No Game", "Select a game or load a ROM first.")
+            return
+
+        iters = self.nes_selfplay_iters_var.get()
+        curiosity = float(self.nes_curiosity_var.get())
+
+        self._nes_playing = True
+        self.nes_watch_btn.configure(state=tk.DISABLED)
+        self.nes_selfplay_btn.configure(state=tk.DISABLED)
+        self.nes_stop_play_btn.configure(state=tk.NORMAL)
+        self._set_status(f"Self-play training: {game}")
+        self._nes_log_msg(f"Starting self-play loop: {game}, {iters} iterations, curiosity={curiosity}")
+
+        def _selfplay() -> None:
+            try:
+                loop = SelfPlayLoop(
+                    game=game,
+                    curiosity_coef=curiosity,
+                )
+                self.nes_model = loop.get_model()
+
+                def _progress(step: int, total: int, metrics: dict) -> None:
+                    if not self._nes_playing:
+                        return
+                    reward = metrics.get("total_reward", 0)
+                    intrinsic = metrics.get("intrinsic_reward", 0)
+                    msg = f"Iter {step+1}/{total} — reward: {reward:.1f}, curiosity: {intrinsic:.1f}"
+                    self.root.after(0, self._nes_log_msg, msg)
+
+                loop.train_run(iterations=iters, progress_callback=_progress)
+                stats = loop.get_stats()
+                self.root.after(0, self._nes_log_msg,
+                    f"Self-play done! Total episodes: {stats['total_episodes']}, best reward: {stats['best_reward']:.1f}")
+            except Exception as e:
+                self.root.after(0, self._nes_log_msg, f"Self-play error: {e}")
+            finally:
+                self.root.after(0, self._nes_play_done)
+
+        threading.Thread(target=_selfplay, daemon=True).start()
+
+    def _nes_stop_play(self) -> None:
+        self._nes_playing = False
+        if hasattr(self, "_nes_viewer"):
+            self._nes_viewer.stop()
+        self._nes_log_msg("Stopping...")
+
+    def _nes_play_done(self) -> None:
+        self._nes_playing = False
+        self.nes_watch_btn.configure(state=tk.NORMAL)
+        self.nes_selfplay_btn.configure(state=tk.NORMAL)
+        self.nes_stop_play_btn.configure(state=tk.DISABLED)
+        self._set_status("Idle")
 
     def _nes_start_training(self) -> None:
-        mode = self.nes_train_mode_var.get()
+        game = self._get_selected_game()
+        if not game:
+            messagebox.showwarning("No Game", "Select a game for RL training.")
+            return
+
         epochs = self.nes_epochs_var.get()
         lr = float(self.nes_lr_var.get())
-
-        if mode == "supervised":
-            data_dir = Path(self.nes_data_dir_var.get())
-            ep_dirs = [d for d in data_dir.iterdir() if d.is_dir() and (d / "metadata.json").exists()]
-            if not ep_dirs:
-                messagebox.showwarning("No Data", f"No episodes found in {data_dir}")
-                return
-            self._nes_log_msg(f"Starting supervised training: {len(ep_dirs)} episodes, {epochs} epochs, lr={lr}")
-        elif mode == "rl":
-            game = self.nes_game_var.get()
-            if not game:
-                messagebox.showwarning("No Game", "Select a game for RL training.")
-                return
-            self._nes_log_msg(f"Starting RL training: {game}, {epochs} iterations, lr={lr}")
+        self._nes_log_msg(f"Starting RL training: {game}, {epochs} iterations, lr={lr}")
 
         self._nes_training = True
         self.nes_train_btn.configure(state=tk.DISABLED)
@@ -770,37 +798,20 @@ class AgentGUI:
 
         def _progress(step: int, total: int, info: object) -> None:
             pct = (step + 1) / total * 100
-            if isinstance(info, float):
-                msg = f"Epoch {step+1}/{total} — loss: {info:.4f}"
-            elif isinstance(info, dict):
-                msg = f"Iter {step+1}/{total} — reward: {info.get('total_reward', 0):.1f}"
+            if isinstance(info, dict):
+                reward = info.get("total_reward", 0)
+                intrinsic = info.get("intrinsic_reward", 0)
+                msg = f"Iter {step+1}/{total} — reward: {reward:.1f}, curiosity: {intrinsic:.1f}"
             else:
                 msg = f"Step {step+1}/{total}"
             self.root.after(0, self._nes_log_msg, msg)
             self.root.after(0, lambda: self.nes_train_progress.configure(value=pct))
 
-        def _train_supervised() -> None:
-            try:
-                data_dir = Path(self.nes_data_dir_var.get())
-                ep_dirs = [d for d in data_dir.iterdir() if d.is_dir() and (d / "metadata.json").exists()]
-                dataset = NESDataset(ep_dirs, frame_stack=self.nes_model.frame_stack)
-                save_dir = Path("training_output") / "nes_supervised"
-                trainer = NESSupervisedTrainer(
-                    self.nes_model, dataset, lr=lr, batch_size=32
-                )
-                losses = trainer.train(epochs=epochs, save_dir=save_dir / "checkpoints", progress_callback=_progress)
-                self.root.after(0, self._nes_log_msg, f"Training complete! Final loss: {losses[-1]:.4f}")
-            except Exception as e:
-                self.root.after(0, self._nes_log_msg, f"Training error: {e}")
-            finally:
-                self.root.after(0, self._nes_training_done)
-
         def _train_rl() -> None:
             try:
-                game = self.nes_game_var.get()
                 save_dir = Path("training_output") / "nes_rl"
                 trainer = NESRLTrainer(
-                    self.nes_model, game, lr=lr
+                    self.nes_model, game=game, lr=lr
                 )
                 history = trainer.train(
                     num_iterations=epochs, save_dir=save_dir / "checkpoints",
@@ -814,8 +825,7 @@ class AgentGUI:
             finally:
                 self.root.after(0, self._nes_training_done)
 
-        target = _train_supervised if mode == "supervised" else _train_rl
-        threading.Thread(target=target, daemon=True).start()
+        threading.Thread(target=_train_rl, daemon=True).start()
 
     def _nes_stop_training(self) -> None:
         self._nes_training = False
