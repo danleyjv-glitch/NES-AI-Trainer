@@ -33,6 +33,7 @@ class NESViewer:
         game: str = "SuperMarioBros",
         scale: int = 2,
         greedy: bool = False,
+        env_factory: object | None = None,
     ) -> None:
         if not _HAS_PYGAME:
             raise ImportError("pygame required: pip install pygame")
@@ -40,6 +41,7 @@ class NESViewer:
         self.game = game
         self.scale = scale
         self.greedy = greedy
+        self._env_factory = env_factory  # callable() -> env, or None to use NESEnv
         self._running = False
         self._thread: threading.Thread | None = None
 
@@ -58,7 +60,10 @@ class NESViewer:
         clock = pygame.time.Clock()
         font = pygame.font.Font(None, 24)
 
-        env = NESEnv(self.game)
+        if self._env_factory:
+            env = self._env_factory()
+        else:
+            env = NESEnv(self.game)
         obs = env.start()
 
         blank = torch.zeros(1, 84, 84)

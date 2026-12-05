@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from computer_agent.agent.nes_model import NESVisionModel, preprocess_for_model
-from computer_agent.environment.nes_env import NESEnv, SIMPLE_ACTION_COUNT
+from computer_agent.environment.nes_env import NESEnv, ExternalNESEnv, SIMPLE_ACTION_COUNT
 
 
 class NESRLTrainer:
@@ -21,6 +21,7 @@ class NESRLTrainer:
         model: NESVisionModel,
         game: str = "SuperMarioBros",
         rom_path: str | None = None,
+        env_factory: object | None = None,
         lr: float = 2.5e-4,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
@@ -34,6 +35,7 @@ class NESRLTrainer:
         self.model = model
         self.game = game
         self.rom_path = rom_path
+        self.env_factory = env_factory  # optional callable() -> env
         self.optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         self.gamma = gamma
         self.gae_lambda = gae_lambda
@@ -45,7 +47,9 @@ class NESRLTrainer:
         self.writer = SummaryWriter(log_dir)
         self.frame_stack = model.frame_stack
 
-    def _make_env(self) -> NESEnv:
+    def _make_env(self) -> NESEnv | ExternalNESEnv:
+        if self.env_factory:
+            return self.env_factory()
         if self.rom_path:
             return NESEnv(game=self.rom_path)
         return NESEnv(game=self.game)

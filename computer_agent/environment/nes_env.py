@@ -151,9 +151,10 @@ class NESEnv:
 
     @staticmethod
     def check_rom_compatibility(path: str) -> tuple[bool, str]:
-        """Check if a ROM file is compatible with nes-py.
+        """Check if a ROM is valid and report mapper support.
 
-        Returns (is_compatible, message).
+        Returns (is_valid, message). A ROM with an unsupported mapper is
+        still valid — it will use the external emulator bridge instead.
         """
         p = Path(path)
         if not p.exists():
@@ -165,12 +166,12 @@ class NESEnv:
         if mapper is None:
             return False, "Could not read ROM header (invalid iNES format)"
         if mapper not in NESEnv.SUPPORTED_MAPPERS:
-            return False, (
-                f"ROM uses mapper {mapper} which nes-py does not support. "
-                f"Supported mappers: {sorted(NESEnv.SUPPORTED_MAPPERS)}. "
-                f"Use the built-in Mario games, or a ROM with mapper 0 (NROM)."
+            return True, (
+                f"ROM uses mapper {mapper} (not natively supported by nes-py). "
+                f"Will use external emulator bridge. "
+                f"Set your emulator path in the NES Games tab."
             )
-        return True, f"ROM OK (mapper {mapper})"
+        return True, f"ROM OK (mapper {mapper}, native nes-py support)"
 
     def start(self) -> NESObservation:
         if self.is_rom_file(self.game):
@@ -283,3 +284,67 @@ class NESEnv:
     @staticmethod
     def list_games() -> list[str]:
         return list(AVAILABLE_GAMES.keys())
+
+
+class ExternalNESEnv:
+    """NES environment that uses an external emulator via screen capture.
+
+    Supports ALL mappers because the real emulator handles hardware emulation.
+    Same interface as NESEnv so the model/trainer can use either.
+    """
+
+    def __init__(
+        self,
+        rom_path: str,
+        emulator_path: str,
+        key_map: dict[str, str] | None = None,
+        startup_delay: float = 3.0,
+    ) -> None:
+        from computer_agent.environment.emulator_bridge import EmulatorBridge, EmulatorConfig
+
+        config = EmulatorConfig(
+            emulator_path=emulator_path,
+            rom_path=rom_path,
+            startup_delay=startup_delay,
+        )
+        if key_map:
+            config.key_map = key_map
+        self._bridge = EmulatorBridge(config)
+        self._last_frame: np.ndarray | None = None
+        self._action_space_n = SIMPLE_ACTION_COUNT
+
+    def start(self) -> NESObservation:
+        raw = self._bridge.start()
+        self._last_frame = raw
+        frame = preprocess_nes_frame(raw)
+        return NESObservation(frame=frame, reward=0.0, done=False, info={})
+
+    def step(self, action: int | NESButton) -> NESObservation:
+        if isinstance(action, NESButton):
+            action_idx = nes_button_to_simple_idx(action)
+        else:
+            action_idx = int(action)
+
+        raw = self._bridge.step(action_idx)
+        self._last_frame = raw
+        frame = preprocess_nes_frame(raw)
+
+        # No extrinsic reward for external ROMs — curiosity drives exploration
+        done = not self._bridge.is_running
+        return NESObservation(frame=frame, reward=0.0, done=done, info={})
+
+    def get_raw_frame(self) -> np.ndarray | None:
+        return self._last_frame
+
+    @property
+    def action_space_size(self) -> int:
+        return self._action_space_n
+
+    def close(self) -> None:
+        self._bridge.close()
+
+    def __enter__(self) -> ExternalNESEnv:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()

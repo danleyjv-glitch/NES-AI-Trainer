@@ -18,7 +18,7 @@ from computer_agent.training.recorder import DemonstrationRecorder
 from computer_agent.training.dataset import DemonstrationDataset
 from computer_agent.training.trainer import SupervisedTrainer
 from computer_agent.agent.nes_model import NESVisionModel
-from computer_agent.environment.nes_env import NESButton, NESEnv, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
+from computer_agent.environment.nes_env import NESButton, NESEnv, ExternalNESEnv, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
 from computer_agent.training.nes_data import NESEpisode, save_episode, record_random_episodes, NESDataset
 from computer_agent.training.nes_trainer import NESRLTrainer
 from computer_agent.self_play import SelfPlayLoop
@@ -230,6 +230,15 @@ class AgentGUI:
         self.nes_rom_var = tk.StringVar()
         ttk.Entry(row1, textvariable=self.nes_rom_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(row1, text="Browse", command=self._browse_nes_rom).pack(side=tk.LEFT)
+
+        row1a = ttk.Frame(sel_frame)
+        row1a.pack(fill=tk.X, padx=8, pady=(0, 8))
+        ttk.Label(row1a, text="Emulator:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_emu_var = tk.StringVar()
+        ttk.Entry(row1a, textvariable=self.nes_emu_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(row1a, text="Browse", command=self._browse_nes_emu).pack(side=tk.LEFT)
+        self.nes_emu_hint = ttk.Label(row1a, text="(for unsupported mappers)", style="Status.TLabel")
+        self.nes_emu_hint.pack(side=tk.LEFT, padx=(4, 0))
 
         row1b = ttk.Frame(sel_frame)
         row1b.pack(fill=tk.X, padx=8, pady=(0, 8))
@@ -678,13 +687,33 @@ class AgentGUI:
         if rom and Path(rom).exists() and Path(rom).suffix.lower() == ".nes":
             ok, msg = NESEnv.check_rom_compatibility(rom)
             if not ok:
-                messagebox.showerror("Incompatible ROM", msg)
+                messagebox.showerror("Invalid ROM", msg)
                 return None
+            # Check if it needs external emulator
+            mapper = NESEnv.get_rom_mapper(rom)
+            if mapper is not None and mapper not in NESEnv.SUPPORTED_MAPPERS:
+                emu = self.nes_emu_var.get().strip()
+                if not emu or not Path(emu).exists():
+                    messagebox.showwarning(
+                        "Emulator Required",
+                        f"ROM uses mapper {mapper} which needs an external emulator.\n"
+                        f"Set your emulator path (e.g. Mesen.exe) in the Emulator field."
+                    )
+                    return None
             return rom
         game = self.nes_game_var.get()
         if game:
             return game
         return None
+
+    def _make_env(self, game: str) -> NESEnv | ExternalNESEnv:
+        """Create the right environment type based on ROM compatibility."""
+        if NESEnv.is_rom_file(game):
+            mapper = NESEnv.get_rom_mapper(game)
+            if mapper is not None and mapper not in NESEnv.SUPPORTED_MAPPERS:
+                emu = self.nes_emu_var.get().strip()
+                return ExternalNESEnv(rom_path=game, emulator_path=emu)
+        return NESEnv(game=game)
 
     def _browse_nes_rom(self) -> None:
         path = filedialog.askopenfilename(
@@ -694,11 +723,15 @@ class AgentGUI:
             self.nes_rom_var.set(path)
             ok, msg = NESEnv.check_rom_compatibility(path)
             self._nes_log_msg(f"ROM selected: {Path(path).name}")
-            if ok:
-                self._nes_log_msg(f"  {msg}")
-            else:
-                self._nes_log_msg(f"  WARNING: {msg}")
-                messagebox.showwarning("ROM Compatibility", msg)
+            self._nes_log_msg(f"  {msg}")
+
+    def _browse_nes_emu(self) -> None:
+        path = filedialog.askopenfilename(
+            filetypes=[("Executable", "*.exe"), ("All Files", "*.*")]
+        )
+        if path:
+            self.nes_emu_var.set(path)
+            self._nes_log_msg(f"Emulator set: {Path(path).name}")
 
     def _refresh_nes_games(self) -> None:
         games = NESEnv.list_games()
@@ -724,7 +757,10 @@ class AgentGUI:
         def _play() -> None:
             try:
                 from computer_agent.viewer import NESViewer
-                viewer = NESViewer(self.nes_model, game=game)
+                viewer = NESViewer(
+                    self.nes_model, game=game,
+                    env_factory=lambda: self._make_env(game),
+                )
                 self._nes_viewer = viewer
                 viewer.run()
             except Exception as e:
@@ -821,7 +857,8 @@ class AgentGUI:
             try:
                 save_dir = Path("training_output") / "nes_rl"
                 trainer = NESRLTrainer(
-                    self.nes_model, game=game, lr=lr
+                    self.nes_model, game=game, lr=lr,
+                    env_factory=lambda: self._make_env(game),
                 )
                 history = trainer.train(
                     num_iterations=epochs, save_dir=save_dir / "checkpoints",
