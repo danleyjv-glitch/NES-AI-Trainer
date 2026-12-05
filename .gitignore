@@ -1,5 +1,7 @@
 .superpowers/
 data/
+training_data/
+training_output/
 __pycache__/
 *.pth
 *.ckpt

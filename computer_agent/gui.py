@@ -149,7 +149,7 @@ class AgentGUI:
         row2 = ttk.Frame(frame)
         row2.pack(fill=tk.X, padx=8, pady=(0, 8))
         ttk.Label(row2, text="Save to:").pack(side=tk.LEFT, padx=(0, 4))
-        self.record_dir_var = tk.StringVar(value="data/demos")
+        self.record_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent.parent / "training_data"))
         ttk.Entry(row2, textvariable=self.record_dir_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(row2, text="Browse", command=self._browse_record_dir).pack(side=tk.LEFT)
 
@@ -176,7 +176,7 @@ class AgentGUI:
         row1 = ttk.Frame(frame)
         row1.pack(fill=tk.X, padx=8, pady=8)
         ttk.Label(row1, text="Data dir:").pack(side=tk.LEFT, padx=(0, 4))
-        self.train_dir_var = tk.StringVar(value="data/demos")
+        self.train_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent.parent / "training_data"))
         ttk.Entry(row1, textvariable=self.train_dir_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(row1, text="Browse", command=self._browse_train_dir).pack(side=tk.LEFT)
 
