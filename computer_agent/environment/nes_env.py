@@ -258,10 +258,15 @@ class NESEnv:
         if self._env is None:
             return None
         try:
-            if hasattr(self._env, "screen"):
-                return self._env.screen
-            if hasattr(self._env, "unwrapped") and hasattr(self._env.unwrapped, "screen"):
-                return self._env.unwrapped.screen
+            # Walk the full wrapper chain to find the actual nes-py env with .screen
+            e = self._env
+            while e is not None:
+                if hasattr(e, "screen"):
+                    return e.screen
+                if hasattr(e, "env"):
+                    e = e.env
+                else:
+                    break
         except Exception:
             pass
         return None
