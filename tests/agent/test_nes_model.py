@@ -2,7 +2,7 @@ import torch
 import pytest
 
 from computer_agent.agent.nes_model import NESVisionModel
-from computer_agent.environment.nes_env import NESButton, NUM_NES_ACTIONS
+from computer_agent.environment.nes_env import NESButton, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
 
 
 def test_nes_model_forward_shape():
@@ -11,7 +11,7 @@ def test_nes_model_forward_shape():
     frames = torch.randn(2, 4, 3, 224, 224)
     with torch.no_grad():
         out = model(frames)
-    assert out["action_logits"].shape == (2, NUM_NES_ACTIONS)
+    assert out["action_logits"].shape == (2, SIMPLE_ACTION_COUNT)
     assert out["value"].shape == (2,)
     assert out["hidden"].shape[0] == 1
     assert out["hidden"].shape[1] == 2

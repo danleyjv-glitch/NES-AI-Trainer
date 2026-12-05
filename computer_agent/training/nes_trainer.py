@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from computer_agent.agent.nes_model import NESVisionModel
-from computer_agent.environment.nes_env import NESButton, NESEnv, NUM_NES_ACTIONS
+from computer_agent.environment.nes_env import NESButton, NESEnv, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
 from computer_agent.training.nes_data import NESDataset, NESEpisode, save_episode
 
 
@@ -107,7 +107,7 @@ class NESRLTrainer:
     def collect_rollout(self) -> dict[str, list]:
         """Play one episode and collect trajectory data."""
         self.model.eval()
-        env = NESEnv(self.game, state=self.state)
+        env = NESEnv(self.game)
         obs = env.start()
 
         frame_buffer: list[torch.Tensor] = [torch.zeros(3, 224, 224)] * self.frame_stack
@@ -138,13 +138,13 @@ class NESRLTrainer:
             action_idx = dist.sample()
             log_prob = dist.log_prob(action_idx)
 
-            action = NESButton(action_idx.item())
+            action_int = action_idx.item()
             rollout["frames"].append(stacked.unsqueeze(0))
             rollout["actions"].append(action_idx)
             rollout["log_probs"].append(log_prob)
             rollout["values"].append(value)
 
-            obs = env.step(action)
+            obs = env.step(action_int)
             rollout["rewards"].append(obs.reward)
             rollout["dones"].append(obs.done)
 

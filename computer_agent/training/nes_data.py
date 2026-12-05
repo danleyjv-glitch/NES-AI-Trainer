@@ -14,6 +14,7 @@ from computer_agent.environment.nes_env import (
     NESEnv,
     NESObservation,
     NUM_NES_ACTIONS,
+    SIMPLE_ACTION_COUNT,
     preprocess_nes_frame,
 )
 
@@ -43,24 +44,24 @@ def record_random_episodes(
     game: str,
     num_episodes: int = 10,
     max_steps: int = 2000,
-    state: str | None = None,
 ) -> list[NESEpisode]:
     """Play random actions and record episodes for baseline data."""
     episodes: list[NESEpisode] = []
-    env = NESEnv(game, state=state)
 
     for ep in range(num_episodes):
+        env = NESEnv(game)
         obs = env.start()
+        n_actions = env.action_space_size or SIMPLE_ACTION_COUNT
         episode = NESEpisode()
         for _ in range(max_steps):
-            action = NESButton(torch.randint(0, NUM_NES_ACTIONS, (1,)).item())
-            episode.add(obs.frame, action, obs.reward)
-            obs = env.step(action)
+            action_idx = torch.randint(0, n_actions, (1,)).item()
+            episode.add(obs.frame, NESButton(min(action_idx, NUM_NES_ACTIONS - 1)), obs.reward)
+            obs = env.step(action_idx)
             if obs.done:
                 break
         episodes.append(episode)
+        env.close()
 
-    env.close()
     return episodes
 
 

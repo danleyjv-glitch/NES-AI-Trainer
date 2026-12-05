@@ -693,25 +693,14 @@ class AgentGUI:
         if path:
             self.nes_rom_var.set(path)
             self._nes_log_msg(f"ROM selected: {Path(path).name}")
-            try:
-                import retro
-                retro.data.merge(str(Path(path).parent), str(Path(path).name))
-                self._nes_log_msg("ROM imported into stable-retro")
-                self._refresh_nes_games()
-            except Exception as e:
-                self._nes_log_msg(f"Note: auto-import failed ({e}). You may need to import the ROM manually.")
+            self._nes_log_msg("Note: Custom ROM support requires stable-retro. Using built-in Super Mario Bros games.")
 
     def _refresh_nes_games(self) -> None:
         games = NESEnv.list_games()
-        nes_games = [g for g in games if "Nes" in g or "nes" in g.lower() or not any(
-            tag in g for tag in ["Sms", "Genesis", "Snes", "Gba", "Atari", "PCEngine"]
-        )]
-        if not nes_games:
-            nes_games = games
-        self.nes_game_combo["values"] = nes_games
-        if nes_games:
+        self.nes_game_combo["values"] = games
+        if games:
             self.nes_game_combo.current(0)
-        self._nes_log_msg(f"Found {len(nes_games)} games available")
+        self._nes_log_msg(f"Found {len(games)} games available")
 
     def _browse_nes_data_dir(self) -> None:
         d = filedialog.askdirectory()

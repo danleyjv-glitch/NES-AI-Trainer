@@ -8,10 +8,17 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+# Fix numpy 2.0 compat for old gym/nes-py
+if not hasattr(np, "bool8"):
+    np.bool8 = np.bool_  # type: ignore[attr-defined]
+
 try:
-    import retro
+    from nes_py.wrappers import JoypadSpace
+    import gym_super_mario_bros
+    from gym_super_mario_bros.actions import SIMPLE_MOVEMENT, RIGHT_ONLY, COMPLEX_MOVEMENT
+    _HAS_NES = True
 except ImportError:
-    retro = None  # type: ignore[assignment]
+    _HAS_NES = False
 
 
 class NESButton(IntEnum):
@@ -54,12 +61,29 @@ _NES_BUTTON_TO_MULTI: dict[NESButton, list[str]] = {
     NESButton.UP_A: ["UP", "A"],
 }
 
+# Map our NESButton enum to gym-super-mario-bros SIMPLE_MOVEMENT indices
+# SIMPLE_MOVEMENT = [NOOP, right, right+A, right+B, right+A+B, A, left]
+_BUTTON_TO_SIMPLE: dict[NESButton, int] = {
+    NESButton.NOOP: 0,
+    NESButton.RIGHT: 1,
+    NESButton.RIGHT_A: 2,
+    NESButton.RIGHT_B: 3,
+    NESButton.A: 5,
+    NESButton.LEFT: 6,
+}
+
+SIMPLE_ACTION_COUNT = 7  # matches SIMPLE_MOVEMENT length
+
 
 def nes_action_to_array(action: NESButton) -> np.ndarray:
     arr = np.zeros(9, dtype=np.int8)
     for btn_name in _NES_BUTTON_TO_MULTI[action]:
         arr[BUTTON_INDEX[btn_name]] = 1
     return arr
+
+
+def nes_button_to_simple_idx(action: NESButton) -> int:
+    return _BUTTON_TO_SIMPLE.get(action, 0)
 
 
 @dataclass
@@ -71,42 +95,79 @@ class NESObservation:
 
 
 def preprocess_nes_frame(frame: np.ndarray) -> torch.Tensor:
-    tensor = torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0
+    tensor = torch.from_numpy(frame.copy()).permute(2, 0, 1).float() / 255.0
     tensor = tensor.unsqueeze(0)
     tensor = F.interpolate(tensor, size=(224, 224), mode="bilinear", align_corners=False)
     return tensor.squeeze(0)
 
 
+# Available game environments
+AVAILABLE_GAMES: dict[str, str] = {
+    "SuperMarioBros-1-1": "SuperMarioBros-1-1-v0",
+    "SuperMarioBros-1-2": "SuperMarioBros-1-2-v0",
+    "SuperMarioBros-1-3": "SuperMarioBros-1-3-v0",
+    "SuperMarioBros-1-4": "SuperMarioBros-1-4-v0",
+    "SuperMarioBros-2-1": "SuperMarioBros-2-1-v0",
+    "SuperMarioBros": "SuperMarioBros-v0",
+    "SuperMarioBros2": "SuperMarioBros2-v0",
+    "SuperMarioBrosRandomLevels": "SuperMarioBrosRandomLevels-v0",
+}
+
+
 class NESEnv:
-    def __init__(self, game: str, state: str | None = None, render: bool = False) -> None:
-        if retro is None:
+    def __init__(self, game: str = "SuperMarioBros", movement: str = "simple") -> None:
+        if not _HAS_NES:
             raise ImportError(
-                "stable-retro is required: pip install stable-retro"
+                "nes-py and gym-super-mario-bros required: "
+                "pip install nes-py gym-super-mario-bros"
             )
         self.game = game
-        self.state = state or retro.State.DEFAULT
-        self.render_mode = render
-        self._env: retro.RetroEnv | None = None
+        self.movement = movement
+        self._env = None
+        self._action_space_n: int = 0
 
     def start(self) -> NESObservation:
-        self._env = retro.make(
-            game=self.game,
-            state=self.state,
-            use_restricted_actions=retro.Actions.ALL,
-        )
-        obs, info = self._env.reset()
-        frame = preprocess_nes_frame(obs)
-        return NESObservation(frame=frame, reward=0.0, done=False, info=info)
+        env_id = AVAILABLE_GAMES.get(self.game, self.game)
+        env = gym_super_mario_bros.make(env_id, render_mode=None, apply_api_compatibility=True)
 
-    def step(self, action: NESButton) -> NESObservation:
-        assert self._env is not None, "Call start() first"
-        arr = nes_action_to_array(action)
-        obs, reward, terminated, truncated, info = self._env.step(arr)
+        if self.movement == "right_only":
+            movements = RIGHT_ONLY
+        elif self.movement == "complex":
+            movements = COMPLEX_MOVEMENT
+        else:
+            movements = SIMPLE_MOVEMENT
+
+        self._env = JoypadSpace(env, movements)
+        self._action_space_n = self._env.action_space.n
+
+        result = self._env.reset()
+        obs = result[0] if isinstance(result, tuple) else result
         frame = preprocess_nes_frame(obs)
-        done = terminated or truncated
+        return NESObservation(frame=frame, reward=0.0, done=False, info={})
+
+    def step(self, action: int | NESButton) -> NESObservation:
+        assert self._env is not None, "Call start() first"
+        if isinstance(action, NESButton):
+            action_idx = nes_button_to_simple_idx(action)
+        else:
+            action_idx = int(action)
+        action_idx = min(action_idx, self._action_space_n - 1)
+
+        result = self._env.step(action_idx)
+        obs, reward, done = result[0], float(result[1]), bool(result[2])
+        info = result[3] if len(result) > 3 else {}
+        if isinstance(info, tuple) and len(result) > 4:
+            info = result[4] if isinstance(result[4], dict) else {}
+            done = done or bool(result[3])
+
+        frame = preprocess_nes_frame(obs)
         return NESObservation(
-            frame=frame, reward=float(reward), done=done, info=info
+            frame=frame, reward=reward, done=done, info=info if isinstance(info, dict) else {}
         )
+
+    @property
+    def action_space_size(self) -> int:
+        return self._action_space_n
 
     def close(self) -> None:
         if self._env is not None:
@@ -121,12 +182,4 @@ class NESEnv:
 
     @staticmethod
     def list_games() -> list[str]:
-        if retro is None:
-            return []
-        return sorted(retro.data.list_games())
-
-    @staticmethod
-    def list_states(game: str) -> list[str]:
-        if retro is None:
-            return []
-        return sorted(retro.data.list_states(game))
+        return list(AVAILABLE_GAMES.keys())

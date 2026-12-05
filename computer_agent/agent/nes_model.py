@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 from torchvision.models import efficientnet_b0
 
-from computer_agent.environment.nes_env import NESButton, NUM_NES_ACTIONS
+from computer_agent.environment.nes_env import NESButton, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
 
 
 class NESVisionModel(nn.Module):
@@ -17,7 +17,7 @@ class NESVisionModel(nn.Module):
 
     def __init__(
         self,
-        num_actions: int = NUM_NES_ACTIONS,
+        num_actions: int = SIMPLE_ACTION_COUNT,
         frame_stack: int = 4,
         hidden_dim: int = 256,
     ) -> None:
