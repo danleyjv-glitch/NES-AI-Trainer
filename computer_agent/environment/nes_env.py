@@ -21,6 +21,9 @@ except ImportError:
     _HAS_NES = False
 
 
+from computer_agent.environment.ram_env import NATIVE_MAPPERS, read_mapper  # noqa: E402
+
+
 class NESButton(IntEnum):
     NOOP = 0
     A = 1
@@ -129,8 +132,7 @@ class NESEnv:
         self._action_space_n: int = 0
         self._is_custom_rom = False
 
-    # nes-py supports these mappers (NROM and a few others)
-    SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 9, 10, 11}
+    SUPPORTED_MAPPERS = NATIVE_MAPPERS
 
     @staticmethod
     def is_rom_file(path: str) -> bool:
@@ -139,15 +141,7 @@ class NESEnv:
     @staticmethod
     def get_rom_mapper(path: str) -> int | None:
         """Read the mapper number from an iNES ROM header."""
-        try:
-            with open(path, "rb") as f:
-                header = f.read(16)
-            if header[:4] != b"NES\x1a":
-                return None
-            mapper = (header[6] >> 4) | (header[7] & 0xF0)
-            return mapper
-        except Exception:
-            return None
+        return read_mapper(path)
 
     @staticmethod
     def check_rom_compatibility(path: str) -> tuple[bool, str]:

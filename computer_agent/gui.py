@@ -17,11 +17,8 @@ from computer_agent.agent.safety import SafetyClassifier, SafetyLevel
 from computer_agent.training.recorder import DemonstrationRecorder
 from computer_agent.training.dataset import DemonstrationDataset
 from computer_agent.training.trainer import SupervisedTrainer
-from computer_agent.agent.nes_model import NESVisionModel
-from computer_agent.environment.nes_env import NESButton, NESEnv, ExternalNESEnv, NUM_NES_ACTIONS, SIMPLE_ACTION_COUNT
-from computer_agent.training.nes_data import NESEpisode, save_episode, record_random_episodes, NESDataset
-from computer_agent.training.nes_trainer import NESRLTrainer
-from computer_agent.self_play import SelfPlayLoop
+from computer_agent.environment.nes_env import NESEnv, ExternalNESEnv
+from computer_agent.environment.ram_env import find_roms, is_native, read_mapper, resolve_rom
 
 
 class AgentGUI:
@@ -35,14 +32,14 @@ class AgentGUI:
             self.config, confirm_callback=self._confirm_command
         )
         self.model = VisionActionTransformer()
-        self.nes_model = NESVisionModel(use_curiosity=True)
         self.recorder: DemonstrationRecorder | None = None
         self._running = False
         self._recording = False
         self._killed = False
         self._step_count = 0
-        self._nes_training = False
-        self._nes_playing = False
+        self._nes_stop = threading.Event()
+        self._nes_trainer = None
+        self._nes_games: dict[str, str] = {}
 
         self.root = tk.Tk()
         self.root.title("Computer Agent")
@@ -220,13 +217,20 @@ class AgentGUI:
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="  NES Games  ")
 
-        # Game selection
-        sel_frame = ttk.LabelFrame(tab, text="Game Setup")
+        sel_frame = ttk.LabelFrame(tab, text="Game")
         sel_frame.pack(fill=tk.X, padx=12, pady=12)
 
+        row1b = ttk.Frame(sel_frame)
+        row1b.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Label(row1b, text="Game:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_game_var = tk.StringVar()
+        self.nes_game_combo = ttk.Combobox(row1b, textvariable=self.nes_game_var, width=48, state="readonly")
+        self.nes_game_combo.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(row1b, text="Refresh", command=self._refresh_nes_games).pack(side=tk.LEFT)
+
         row1 = ttk.Frame(sel_frame)
-        row1.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Label(row1, text="ROM file:").pack(side=tk.LEFT, padx=(0, 4))
+        row1.pack(fill=tk.X, padx=8, pady=(0, 8))
+        ttk.Label(row1, text="Or ROM file:").pack(side=tk.LEFT, padx=(0, 4))
         self.nes_rom_var = tk.StringVar()
         ttk.Entry(row1, textvariable=self.nes_rom_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(row1, text="Browse", command=self._browse_nes_rom).pack(side=tk.LEFT)
@@ -237,76 +241,54 @@ class AgentGUI:
         self.nes_emu_var = tk.StringVar()
         ttk.Entry(row1a, textvariable=self.nes_emu_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(row1a, text="Browse", command=self._browse_nes_emu).pack(side=tk.LEFT)
-        self.nes_emu_hint = ttk.Label(row1a, text="(for unsupported mappers)", style="Status.TLabel")
-        self.nes_emu_hint.pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(row1a, text="(only for games the built-in emulator can't run)",
+                  style="Status.TLabel").pack(side=tk.LEFT, padx=(4, 0))
 
-        row1b = ttk.Frame(sel_frame)
-        row1b.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row1b, text="Built-in game:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_game_var = tk.StringVar()
-        self.nes_game_combo = ttk.Combobox(row1b, textvariable=self.nes_game_var, width=35, state="readonly")
-        self.nes_game_combo.pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(row1b, text="Refresh Games", command=self._refresh_nes_games).pack(side=tk.LEFT)
-
-        # Play / Watch section
-        play_frame = ttk.LabelFrame(tab, text="Watch AI Play")
+        play_frame = ttk.LabelFrame(tab, text="Play")
         play_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
-
         play_row = ttk.Frame(play_frame)
         play_row.pack(fill=tk.X, padx=8, pady=8)
         self.nes_watch_btn = ttk.Button(play_row, text="Watch AI Play", command=self._nes_watch_play)
         self.nes_watch_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.nes_selfplay_btn = ttk.Button(play_row, text="Self-Play Train", command=self._nes_self_play_train)
-        self.nes_selfplay_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.nes_stop_play_btn = ttk.Button(play_row, text="Stop", command=self._nes_stop_play, state=tk.DISABLED)
-        self.nes_stop_play_btn.pack(side=tk.LEFT)
+        self.nes_record_btn = ttk.Button(play_row, text="Record My Play", command=self._nes_record_demo)
+        self.nes_record_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.nes_bench_btn = ttk.Button(play_row, text="Benchmark All Games", command=self._nes_benchmark)
+        self.nes_bench_btn.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(play_row, text="Recordings teach the AI your goals and routes.",
+                  style="Status.TLabel").pack(side=tk.LEFT, padx=(4, 0))
 
-        play_row2 = ttk.Frame(play_frame)
-        play_row2.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(play_row2, text="Iterations:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_selfplay_iters_var = tk.IntVar(value=100)
-        ttk.Spinbox(play_row2, from_=10, to=100000, textvariable=self.nes_selfplay_iters_var, width=8).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Label(play_row2, text="Curiosity:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_curiosity_var = tk.StringVar(value="0.2")
-        ttk.Entry(play_row2, textvariable=self.nes_curiosity_var, width=6).pack(side=tk.LEFT)
-
-        # Training
-        train_frame = ttk.LabelFrame(tab, text="RL Training (PPO + Curiosity)")
+        train_frame = ttk.LabelFrame(tab, text="Train (learns from game memory: PPO + RND curiosity + Go-Explore)")
         train_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
-
         row3b = ttk.Frame(train_frame)
         row3b.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Label(row3b, text="Iterations:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_epochs_var = tk.IntVar(value=100)
-        ttk.Spinbox(row3b, from_=1, to=10000, textvariable=self.nes_epochs_var, width=6).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Label(row3b, text="LR:").pack(side=tk.LEFT, padx=(0, 4))
-        self.nes_lr_var = tk.StringVar(value="2.5e-4")
-        ttk.Entry(row3b, textvariable=self.nes_lr_var, width=10).pack(side=tk.LEFT)
+        ttk.Label(row3b, text="Steps:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_steps_var = tk.IntVar(value=1_000_000)
+        ttk.Spinbox(row3b, from_=10_000, to=100_000_000, increment=100_000, textvariable=self.nes_steps_var,
+                    width=12).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(row3b, text="Parallel games:").pack(side=tk.LEFT, padx=(0, 4))
+        self.nes_envs_var = tk.IntVar(value=8)
+        ttk.Spinbox(row3b, from_=1, to=32, textvariable=self.nes_envs_var, width=4).pack(side=tk.LEFT, padx=(0, 12))
+        self.nes_watch_train_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row3b, text="Show live window", variable=self.nes_watch_train_var).pack(side=tk.LEFT, padx=(0, 12))
+        self.nes_pixels_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row3b, text="Also use pixels", variable=self.nes_pixels_var).pack(side=tk.LEFT)
 
         btn_row2 = ttk.Frame(train_frame)
         btn_row2.pack(fill=tk.X, padx=8, pady=(0, 8))
-        self.nes_train_btn = ttk.Button(btn_row2, text="Start RL Training", command=self._nes_start_training)
+        self.nes_train_btn = ttk.Button(btn_row2, text="Start Training", command=self._nes_start_training)
         self.nes_train_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.nes_stop_train_btn = ttk.Button(btn_row2, text="Stop", command=self._nes_stop_training, state=tk.DISABLED)
-        self.nes_stop_train_btn.pack(side=tk.LEFT)
-
+        self.nes_stop_btn = ttk.Button(btn_row2, text="Stop", command=self._nes_stop_all, state=tk.DISABLED)
+        self.nes_stop_btn.pack(side=tk.LEFT)
         self.nes_train_progress = ttk.Progressbar(train_frame, mode="determinate", length=400)
         self.nes_train_progress.pack(padx=8, pady=(0, 8), fill=tk.X)
 
-        # NES model info
-        nes_params = sum(p.numel() for p in self.nes_model.parameters())
-        row3c = ttk.Frame(train_frame)
-        row3c.pack(fill=tk.X, padx=8, pady=(0, 8))
-        ttk.Label(row3c, text=f"NES Model: {nes_params:,} params (Nature CNN + ICM)", style="Status.TLabel").pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Button(row3c, text="Load Checkpoint", command=self._load_nes_checkpoint).pack(side=tk.LEFT)
-
-        # Log
         self.nes_log = scrolledtext.ScrolledText(
             tab, width=60, height=8,
             bg="#181825", fg="#cdd6f4", insertbackground="#cdd6f4",
             font=("Consolas", 9), state=tk.DISABLED, wrap=tk.WORD
         )
         self.nes_log.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+        self._refresh_nes_games()
 
     # ── Settings Tab ─────────────────────────────────────────────
     def _build_settings_tab(self) -> None:
@@ -681,65 +663,99 @@ class AgentGUI:
         self.nes_log.see(tk.END)
         self.nes_log.configure(state=tk.DISABLED)
 
-    def _get_selected_game(self) -> str | None:
-        """Get the game identifier — ROM path if set, otherwise built-in game name."""
-        rom = self.nes_rom_var.get().strip()
-        if rom and Path(rom).exists() and Path(rom).suffix.lower() == ".nes":
-            ok, msg = NESEnv.check_rom_compatibility(rom)
-            if not ok:
-                messagebox.showerror("Invalid ROM", msg)
-                return None
-            # Check if it needs external emulator
-            mapper = NESEnv.get_rom_mapper(rom)
-            if mapper is not None and mapper not in NESEnv.SUPPORTED_MAPPERS:
-                emu = self.nes_emu_var.get().strip()
-                if not emu or not Path(emu).exists():
-                    messagebox.showwarning(
-                        "Emulator Required",
-                        f"ROM uses mapper {mapper} which needs an external emulator.\n"
-                        f"Set your emulator path (e.g. Mesen.exe) in the Emulator field."
-                    )
-                    return None
-            return rom
-        game = self.nes_game_var.get()
-        if game:
-            return game
-        return None
+    def _nes_log_async(self, text: str) -> None:
+        self.root.after(0, self._nes_log_msg, text)
 
-    def _make_env(self, game: str) -> NESEnv | ExternalNESEnv:
-        """Create the right environment type based on ROM compatibility."""
-        if NESEnv.is_rom_file(game):
-            mapper = NESEnv.get_rom_mapper(game)
-            if mapper is not None and mapper not in NESEnv.SUPPORTED_MAPPERS:
-                emu = self.nes_emu_var.get().strip()
-                return ExternalNESEnv(rom_path=game, emulator_path=emu)
-        return NESEnv(game=game)
+    def _get_selected_game(self) -> str | None:
+        """ROM path if one is entered, otherwise the game chosen in the list."""
+        rom = self.nes_rom_var.get().strip()
+        if rom:
+            if not Path(rom).exists():
+                messagebox.showerror("ROM not found", rom)
+                return None
+            try:
+                resolved = resolve_rom(rom)
+            except (FileNotFoundError, ValueError) as e:
+                messagebox.showerror("Invalid ROM", str(e))
+                return None
+            if not is_native(resolved) and not Path(self.nes_emu_var.get().strip() or "-").exists():
+                messagebox.showwarning(
+                    "Emulator Required",
+                    f"This ROM uses mapper {read_mapper(resolved)}, which the built-in emulator can't run.\n"
+                    "Set your emulator path (e.g. Mesen.exe) to play it by screen capture "
+                    "(pixels only, no memory learning).")
+                return None
+            return rom
+        label = self.nes_game_var.get()
+        return self._nes_games.get(label) if label else None
 
     def _browse_nes_rom(self) -> None:
-        path = filedialog.askopenfilename(
-            filetypes=[("NES ROM", "*.nes"), ("All Files", "*.*")]
-        )
+        path = filedialog.askopenfilename(filetypes=[("NES ROM", "*.nes *.zip"), ("All Files", "*.*")])
         if path:
             self.nes_rom_var.set(path)
-            ok, msg = NESEnv.check_rom_compatibility(path)
-            self._nes_log_msg(f"ROM selected: {Path(path).name}")
-            self._nes_log_msg(f"  {msg}")
+            native = is_native(path)
+            self._nes_log_msg(f"ROM selected: {Path(path).name} — "
+                              + ("built-in emulator, learns from memory" if native
+                                 else "needs the external emulator (pixels only)"))
 
     def _browse_nes_emu(self) -> None:
-        path = filedialog.askopenfilename(
-            filetypes=[("Executable", "*.exe"), ("All Files", "*.*")]
-        )
+        path = filedialog.askopenfilename(filetypes=[("Executable", "*.exe"), ("All Files", "*.*")])
         if path:
             self.nes_emu_var.set(path)
             self._nes_log_msg(f"Emulator set: {Path(path).name}")
 
     def _refresh_nes_games(self) -> None:
-        games = NESEnv.list_games()
-        self.nes_game_combo["values"] = games
-        if games:
+        games: dict[str, str] = {"Super Mario Bros. (bundled)": "SuperMarioBros"}
+        seen_stems: set[str] = set()
+        for path in find_roms("Games"):
+            try:
+                stem = resolve_rom(path).stem
+            except (FileNotFoundError, ValueError):
+                continue
+            if stem in seen_stems or not is_native(path):
+                continue
+            seen_stems.add(stem)
+            games[stem] = str(path)
+        self._nes_games = games
+        self.nes_game_combo["values"] = list(games)
+        if games and not self.nes_game_var.get():
             self.nes_game_combo.current(0)
-        self._nes_log_msg(f"Found {len(games)} games available")
 
+    def _nes_busy(self, busy: bool) -> None:
+        state = tk.DISABLED if busy else tk.NORMAL
+        for btn in (self.nes_watch_btn, self.nes_record_btn, self.nes_train_btn, self.nes_bench_btn):
+            btn.configure(state=state)
+        self.nes_stop_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        if not busy:
+            self._set_status("Idle")
+
+    def _nes_run(self, status: str, work) -> None:
+        """Run NES work on a background thread with the buttons locked."""
+        self._nes_stop = threading.Event()
+        self._nes_busy(True)
+        self._set_status(status)
+
+        def _wrapped() -> None:
+            try:
+                work(self._nes_stop)
+            except Exception as e:
+                self._nes_log_async(f"Error: {e}")
+            finally:
+                self._nes_trainer = None
+                self.root.after(0, self._nes_busy, False)
+
+        threading.Thread(target=_wrapped, daemon=True).start()
+
+    def _nes_stop_all(self) -> None:
+        self._nes_stop.set()
+        if self._nes_trainer is not None:
+            self._nes_trainer.stop_requested = True
+            self._nes_log_msg("Stopping after the current update (progress is saved)...")
+        if hasattr(self, "_nes_viewer"):
+            self._nes_viewer.stop()
+
+    def _external_env(self, game: str) -> ExternalNESEnv:
+        return ExternalNESEnv(rom_path=str(resolve_rom(game)), emulator_path=self.nes_emu_var.get().strip())
 
     def _nes_watch_play(self) -> None:
         game = self._get_selected_game()
@@ -747,151 +763,95 @@ class AgentGUI:
             messagebox.showwarning("No Game", "Select a game or load a ROM first.")
             return
 
-        self._nes_playing = True
-        self.nes_watch_btn.configure(state=tk.DISABLED)
-        self.nes_selfplay_btn.configure(state=tk.DISABLED)
-        self.nes_stop_play_btn.configure(state=tk.NORMAL)
-        self._set_status(f"Watching AI play: {game}")
-        self._nes_log_msg(f"Opening live viewer for {game}...")
+        def _work(stop: threading.Event) -> None:
+            if is_native(game):
+                from computer_agent.ram_viewer import watch_policy
+                watch_policy(game, stop=stop, log=self._nes_log_async)
+                return
+            from computer_agent.agent.nes_model import NESVisionModel
+            from computer_agent.viewer import NESViewer
+            self._nes_log_async("External emulator: watching the pixel-based agent.")
+            self._nes_viewer = NESViewer(NESVisionModel(use_curiosity=True), game=game,
+                                         env_factory=lambda: self._external_env(game))
+            self._nes_viewer.run()
 
-        def _play() -> None:
-            try:
-                from computer_agent.viewer import NESViewer
-                viewer = NESViewer(
-                    self.nes_model, game=game,
-                    env_factory=lambda: self._make_env(game),
-                )
-                self._nes_viewer = viewer
-                viewer.run()
-            except Exception as e:
-                self.root.after(0, self._nes_log_msg, f"Viewer error: {e}")
-            finally:
-                self.root.after(0, self._nes_play_done)
+        self._nes_run(f"Watching AI play: {Path(game).stem}", _work)
 
-        threading.Thread(target=_play, daemon=True).start()
-
-    def _nes_self_play_train(self) -> None:
+    def _nes_record_demo(self) -> None:
         game = self._get_selected_game()
         if not game:
             messagebox.showwarning("No Game", "Select a game or load a ROM first.")
             return
+        if not is_native(game):
+            messagebox.showinfo("Not available", "Recording needs a game the built-in emulator runs.")
+            return
+        self._nes_log_msg("Recording: arrows move, X = A, Z = B, Enter = Start, RShift = Select. Esc saves.")
 
-        iters = self.nes_selfplay_iters_var.get()
-        curiosity = float(self.nes_curiosity_var.get())
+        def _work(stop: threading.Event) -> None:
+            from computer_agent.ram_viewer import record_demo
+            record_demo(game, stop=stop, log=self._nes_log_async)
 
-        self._nes_playing = True
-        self.nes_watch_btn.configure(state=tk.DISABLED)
-        self.nes_selfplay_btn.configure(state=tk.DISABLED)
-        self.nes_stop_play_btn.configure(state=tk.NORMAL)
-        self._set_status(f"Self-play training: {game}")
-        self._nes_log_msg(f"Starting self-play loop: {game}, {iters} iterations, curiosity={curiosity}")
-
-        def _selfplay() -> None:
-            try:
-                loop = SelfPlayLoop(
-                    game=game,
-                    curiosity_coef=curiosity,
-                )
-                self.nes_model = loop.get_model()
-
-                def _progress(step: int, total: int, metrics: dict) -> None:
-                    if not self._nes_playing:
-                        return
-                    reward = metrics.get("total_reward", 0)
-                    intrinsic = metrics.get("intrinsic_reward", 0)
-                    msg = f"Iter {step+1}/{total} — reward: {reward:.1f}, curiosity: {intrinsic:.1f}"
-                    self.root.after(0, self._nes_log_msg, msg)
-
-                loop.train_run(iterations=iters, progress_callback=_progress)
-                stats = loop.get_stats()
-                self.root.after(0, self._nes_log_msg,
-                    f"Self-play done! Total episodes: {stats['total_episodes']}, best reward: {stats['best_reward']:.1f}")
-            except Exception as e:
-                self.root.after(0, self._nes_log_msg, f"Self-play error: {e}")
-            finally:
-                self.root.after(0, self._nes_play_done)
-
-        threading.Thread(target=_selfplay, daemon=True).start()
-
-    def _nes_stop_play(self) -> None:
-        self._nes_playing = False
-        if hasattr(self, "_nes_viewer"):
-            self._nes_viewer.stop()
-        self._nes_log_msg("Stopping...")
-
-    def _nes_play_done(self) -> None:
-        self._nes_playing = False
-        self.nes_watch_btn.configure(state=tk.NORMAL)
-        self.nes_selfplay_btn.configure(state=tk.NORMAL)
-        self.nes_stop_play_btn.configure(state=tk.DISABLED)
-        self._set_status("Idle")
+        self._nes_run(f"Recording your play: {Path(game).stem}", _work)
 
     def _nes_start_training(self) -> None:
         game = self._get_selected_game()
         if not game:
-            messagebox.showwarning("No Game", "Select a game for RL training.")
+            messagebox.showwarning("No Game", "Select a game for training.")
+            return
+        steps = int(self.nes_steps_var.get())
+        envs = int(self.nes_envs_var.get())
+        watch = bool(self.nes_watch_train_var.get())
+        pixels = bool(self.nes_pixels_var.get())
+        self.nes_train_progress["value"] = 0
+
+        if not is_native(game):
+            messagebox.showinfo(
+                "Not available",
+                "Training needs a game the built-in emulator runs (mappers 0-3), because the AI "
+                "learns from the game's memory. This ROM can only be watched in the external emulator.")
             return
 
-        epochs = self.nes_epochs_var.get()
-        lr = float(self.nes_lr_var.get())
-        self._nes_log_msg(f"Starting RL training: {game}, {epochs} iterations, lr={lr}")
+        def _work(stop: threading.Event) -> None:
+            from computer_agent.training.ppo import NESTrainer, TrainConfig
+            trainer = NESTrainer(TrainConfig(game=game, num_envs=envs, use_pixels=pixels, total_steps=steps),
+                                 log=self._nes_log_async)
+            self._nes_trainer = trainer
+            self._nes_log_async(f"Memory map: {trainer.analyzer.describe()}")
 
-        self._nes_training = True
-        self.nes_train_btn.configure(state=tk.DISABLED)
-        self.nes_stop_train_btn.configure(state=tk.NORMAL)
-        self.nes_train_progress["value"] = 0
-        self._set_status("NES Training...")
+            def _progress(m: dict) -> None:
+                done = m["global_step"] - start_step
+                self.root.after(0, lambda: self.nes_train_progress.configure(value=min(100, 100 * done / steps)))
+                if m["update"] % 5 == 0:
+                    self._nes_log_async(
+                        f"{m['global_step']:,} steps ({m['steps_per_sec']:.0f}/s) | goals/ep "
+                        f"{m.get('recent_objective', 0):+.2f} | new places/ep {m.get('recent_cells', 0):.1f} | "
+                        f"lives lost {m.get('recent_life_lost', 0):.0%} | explored cells {m['archive_cells']:,}")
 
-        def _progress(step: int, total: int, info: object) -> None:
-            pct = (step + 1) / total * 100
-            if isinstance(info, dict):
-                reward = info.get("total_reward", 0)
-                intrinsic = info.get("intrinsic_reward", 0)
-                msg = f"Iter {step+1}/{total} — reward: {reward:.1f}, curiosity: {intrinsic:.1f}"
-            else:
-                msg = f"Step {step+1}/{total}"
-            self.root.after(0, self._nes_log_msg, msg)
-            self.root.after(0, lambda: self.nes_train_progress.configure(value=pct))
+            start_step = trainer.stats["global_step"]
+            if watch:
+                from computer_agent.ram_viewer import watch_training
+                viewer = threading.Thread(target=watch_training, args=(trainer, stop), daemon=True)
+                viewer.start()
+            trainer.train(on_update=_progress)
+            stop.set()
+            self._nes_log_async(f"Training saved. Learned: {trainer.analyzer.describe()}")
 
-        def _train_rl() -> None:
-            try:
-                save_dir = Path("training_output") / "nes_rl"
-                trainer = NESRLTrainer(
-                    self.nes_model, game=game, lr=lr,
-                    env_factory=lambda: self._make_env(game),
-                )
-                history = trainer.train(
-                    num_iterations=epochs, save_dir=save_dir / "checkpoints",
-                    progress_callback=_progress
-                )
-                last = history[-1] if history else {}
-                self.root.after(0, self._nes_log_msg,
-                    f"RL training complete! Final reward: {last.get('total_reward', 0):.1f}")
-            except Exception as e:
-                self.root.after(0, self._nes_log_msg, f"Training error: {e}")
-            finally:
-                self.root.after(0, self._nes_training_done)
+        self._nes_run(f"Training on {Path(game).stem}", _work)
 
-        threading.Thread(target=_train_rl, daemon=True).start()
+    def _nes_benchmark(self) -> None:
+        games = [g for g in self._nes_games.values()]
 
-    def _nes_stop_training(self) -> None:
-        self._nes_training = False
-        self._nes_log_msg("Stopping after current step...")
+        def _work(stop: threading.Event) -> None:
+            from computer_agent.evaluation.nes_benchmark import evaluate
+            for g in games:
+                if stop.is_set():
+                    break
+                for r in evaluate(g, episodes=3):
+                    self._nes_log_async(f"{r.game[:28]:28s} {r.agent:7s} goals {r.goal_events:+.2f} "
+                                        f"places {r.new_places:.1f} steps {r.steps:.0f}")
 
-    def _nes_training_done(self) -> None:
-        self._nes_training = False
-        self.nes_train_btn.configure(state=tk.NORMAL)
-        self.nes_stop_train_btn.configure(state=tk.DISABLED)
-        self._set_status("Idle")
-
-    def _load_nes_checkpoint(self) -> None:
-        path = filedialog.askopenfilename(
-            filetypes=[("PyTorch Checkpoint", "*.pth"), ("All Files", "*.*")]
-        )
-        if path:
-            import torch as _torch
-            self.nes_model.load_state_dict(_torch.load(path, weights_only=True))
-            self._nes_log_msg(f"Loaded NES checkpoint: {Path(path).name}")
+        self._nes_log_msg(f"Benchmarking {len(games)} games (random vs trained where available)...")
+        self._nes_run("Benchmarking", _work)
 
     # ── Run ──────────────────────────────────────────────────────
     def run(self) -> None:
