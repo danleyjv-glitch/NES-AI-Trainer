@@ -8,10 +8,12 @@ SCORE = [0x10, 0x11, 0x12]  # BCD digits, most significant first
 CLOCK = 0x20
 LIVES = 0x30
 ENEMIES = 0x31
+FLAG = 0x2F  # a status flag that flips 1 -> 0 at every death, like SMB's 0x3EE
 X, PAGE = 0x40, 0x41
 
 
-def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: bool = True):
+def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: bool = True,
+            decoy_flag: bool = False):
     """Yield (prev, cur) RAM pairs for a fake game with score, clock, lives, enemies and a 16-bit x."""
     rng = np.random.default_rng(seed)
     ram = np.zeros(2048, np.uint8)
@@ -35,6 +37,14 @@ def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: 
             ram[ENEMIES] -= 1  # killing an enemy: no reload, no respawn
             if ram[ENEMIES] == 0:
                 ram[ENEMIES] = 9
+        if decoy_flag:
+            phase = t % 400
+            if phase == 350:
+                ram[FLAG] = 1
+            elif phase == 0:
+                ram[FLAG] = 0
+            elif phase == 100:
+                ram[FLAG] = 29
         if t % 400 == 0:
             if blip:
                 ram[0x32] = 0  # one-step blip, flips back next step
@@ -162,3 +172,10 @@ def test_save_from_older_version_is_ignored_not_crashing(tmp_path):
         old = {k: z[k] for k in z.files if k != "inc_calm"}
     np.savez_compressed(tmp_path / "analyzer.npz", **old)
     assert RamAnalyzer(max_envs=1).load(tmp_path) is False
+
+
+def test_flag_that_only_drops_from_one_is_not_lives():
+    an = RamAnalyzer(max_envs=1, refresh_every=500)
+    an.set_positions([X])
+    _feed(an, steps=4000, decoy_flag=True)
+    assert an.lives_byte == LIVES

@@ -80,6 +80,9 @@ class RamAnalyzer:
         self.iv_sq = np.zeros(RAM_SIZE, np.float64)
         self.dec_events = np.zeros(RAM_SIZE, np.int64)
         self.dec_confirmed = np.zeros(RAM_SIZE, np.int64)
+        # Values each byte held right before a confirmed drop. A lives counter counts down
+        # through several (3 -> 2 -> 1 -> 0); a status flag only ever drops 1 -> 0.
+        self.dec_from = np.zeros((RAM_SIZE, 256), bool)
         self.carry_hits: dict[int, np.ndarray] = {}
         self.wrap_n: dict[int, int] = {}
 
@@ -220,6 +223,7 @@ class RamAnalyzer:
             self.dec_events[addr] += 1
             if (spike or teleport) and persisted:
                 self.dec_confirmed[addr] += 1
+                self.dec_from[addr, ring[(t - 1) % _RAM_RING]] = True
         self._pending = keep
 
     # ── Model derivation ───────────────────────────────────────────────────
@@ -241,7 +245,8 @@ class RamAnalyzer:
         self._lives_watch[STACK_PAGE] = False
 
         ratio = np.divide(self.dec_confirmed, self.dec_events, out=np.zeros(RAM_SIZE), where=self.dec_events > 0)
-        lives_ok = (self.dec_confirmed >= 2) & (ratio >= 0.6) & (distinct >= 3) & (self.inc < self.dec)
+        lives_ok = ((self.dec_confirmed >= 2) & (ratio >= 0.6) & (distinct >= 3) & (self.inc < self.dec)
+                    & (self.dec_from.sum(1) >= 2))
         if lives_ok.any():
             self.lives_byte = int(np.argmax(np.where(lives_ok, self.dec_confirmed * ratio, -np.inf)))
 
@@ -374,7 +379,7 @@ class RamAnalyzer:
     # ── Persistence ─────────────────────────────────────────────────────────
 
     _ARRAYS = ("change", "inc", "dec", "dec_true", "inc_calm", "seen", "iv_n", "iv_sum", "iv_sq",
-               "dec_events", "dec_confirmed", "clock", "autonomous")
+               "dec_events", "dec_confirmed", "dec_from", "clock", "autonomous")
     _META = ("n_obs", "changed_total", "position_bytes", "position_quant", "context_bytes",
              "objective_groups", "lives_byte", "cells_frozen", "cell_version")
 
