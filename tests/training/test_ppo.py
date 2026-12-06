@@ -78,3 +78,17 @@ def test_vec_envs_agree(cls, mario_rom, mario_boot):
         assert set(out) == {1}
     finally:
         env.close()
+
+
+def test_mismatched_saved_model_is_backed_up_not_overwritten(mario_game_dir):
+    logs: list[str] = []
+    NESTrainer(_cfg(mario_game_dir), log=logs.append).train()
+    gdir = mario_game_dir / game_slug("SuperMarioBros")
+    original = (gdir / "latest.pt").read_bytes()
+
+    pixel = NESTrainer(_cfg(mario_game_dir, use_pixels=True), log=logs.append)
+    assert pixel.stats["global_step"] == 0
+    backups = list(gdir.glob("backup_*/latest.pt"))
+    assert len(backups) == 1 and backups[0].read_bytes() == original
+    assert (backups[0].parent / "stats.json").exists()
+    assert any("backup_" in m for m in logs)

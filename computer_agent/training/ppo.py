@@ -24,6 +24,7 @@ import json
 import os
 import random
 import re
+import shutil
 import time
 from collections import deque
 from collections.abc import Callable
@@ -140,7 +141,10 @@ class NESTrainer:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         cfg = ckpt["config"]
         if cfg["num_actions"] != self.num_actions or cfg["use_pixels"] != self.cfg.use_pixels:
-            self.log("Saved model doesn't match this setup (actions/pixels changed); starting a fresh policy.")
+            backup = self._backup_models()
+            self.log(f"Saved model doesn't match this setup (actions {cfg['num_actions']} vs {self.num_actions}, "
+                     f"pixels {cfg['use_pixels']} vs {self.cfg.use_pixels}); starting a fresh policy. "
+                     f"The old model was moved to {backup}.")
             return
         self.model.load_state_dict(ckpt["state_dict"])
         self.rnd.load_state_dict(ckpt["rnd"])
@@ -148,6 +152,15 @@ class NESTrainer:
         self.optimizer.load_state_dict(ckpt["optimizer"])
         self.stats.update(ckpt.get("stats", {}))
         self.log(f"Resumed: {self.stats['global_step']:,} steps, {self.stats['episodes']:,} episodes so far.")
+
+    def _backup_models(self) -> Path:
+        """Move the saved policy files aside so a fresh run can't overwrite them."""
+        backup = self.dir / time.strftime("backup_%Y%m%d_%H%M%S")
+        backup.mkdir(parents=True, exist_ok=True)
+        for name in ("latest.pt", "best.pt", "stats.json", "metrics.csv"):
+            if (self.dir / name).exists():
+                shutil.move(str(self.dir / name), str(backup / name))
+        return backup
 
     def save(self, best: bool = False) -> None:
         extra = {"rnd": self.rnd.state_dict(), "int_rms": self.int_rms.state_dict(),
