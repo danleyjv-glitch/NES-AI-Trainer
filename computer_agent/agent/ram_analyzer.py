@@ -36,6 +36,8 @@ _RAM_RING = 64
 _SPIKE_WINDOW = 3
 _DEATH_WINDOW = 30  # agent steps either side of a lives drop to look for a respawn
 _TELEPORT = 32  # a position change this big in one step is a respawn, not movement
+_MAX_JUMP_SHARE = 0.1  # real positions jump on ~2% of moves (respawns); scratch bytes ~20%
+_MIN_MOVES = 200  # moves seen before a position byte can be judged
 _MAX_GROUP = 6
 STACK_PAGE = slice(0x100, 0x200)  # 6502 hardware stack: return addresses, never game state
 
@@ -61,13 +63,16 @@ class RamAnalyzer:
         quant: int = 16,
         refresh_every: int = 2000,
         freeze_after: int = 100_000,
+        live_warmup: int = 2000,
     ) -> None:
         self.max_envs = max_envs
         self.quant = quant
         self.refresh_every = refresh_every
         self.freeze_after = freeze_after
+        self.live_warmup = live_warmup
 
         self.n_obs = 0
+        self.n_obs_live = 0
         self.changed_total = 0
         self.change = np.zeros(RAM_SIZE, np.int64)
         self.inc = np.zeros(RAM_SIZE, np.int64)
@@ -83,6 +88,12 @@ class RamAnalyzer:
         # Values each byte held right before a confirmed drop. A lives counter counts down
         # through several (3 -> 2 -> 1 -> 0); a status flag only ever drops 1 -> 0.
         self.dec_from = np.zeros((RAM_SIZE, 256), bool)
+        self.move_n = np.zeros(RAM_SIZE, np.int64)
+        # Calm increases seen once episodes end at a death. Before the lives byte is known,
+        # play can run past game over into the attract-mode demo, whose counters look like
+        # progress; a byte must keep rising afterwards to anchor an objective.
+        self.inc_live = np.zeros(RAM_SIZE, np.int64)
+        self.jump_n = np.zeros(RAM_SIZE, np.int64)
         self.carry_hits: dict[int, np.ndarray] = {}
         self.wrap_n: dict[int, int] = {}
 
@@ -133,6 +144,8 @@ class RamAnalyzer:
         d = signed_delta(prev, cur)
         changed = d != 0
         n_changed = changed.sum(1)
+        self.move_n += changed.sum(0)
+        self.jump_n += (np.abs(d) >= _TELEPORT).sum(0)
         mean_changed = (self.changed_total + int(n_changed.sum())) / (self.n_obs + n)
         spike_rows = n_changed >= max(100.0, 4.0 * mean_changed)
 
@@ -160,6 +173,9 @@ class RamAnalyzer:
         true_drop = (d < 0) & ~carry & ~spike_rows[:, None]
         self.dec_true += true_drop.sum(0)
         self.inc_calm += (up & ~spike_rows[:, None]).sum(0)
+        if self.lives_byte is not None:
+            self.inc_live += (up & ~spike_rows[:, None]).sum(0)
+            self.n_obs_live += n
 
         dec1 = (c16 == (p16 - 1) % 256) & ((p16 <= 99) | (p16 == 0)) & self._lives_watch
         w = np.asarray(self.position_bytes, np.int64)
@@ -251,11 +267,27 @@ class RamAnalyzer:
             self.lives_byte = int(np.argmax(np.where(lives_ok, self.dec_confirmed * ratio, -np.inf)))
 
         if not self.cells_frozen:
+            self._drop_jumpy_positions()
             self._refresh_context()
         self._refresh_objectives(freq)
 
         if not self.cells_frozen and self.position_bytes and self.n_obs >= self.freeze_after:
             self.cells_frozen = True
+
+    def _drop_jumpy_positions(self) -> None:
+        """Drop probed position bytes that jump too often to be a real position.
+
+        Probing can pick a scratch byte that follows the player for a moment but is
+        rewritten with unrelated values most frames; its jumps would look like
+        respawns and fill the cell archive with noise.
+        """
+        keep = [i for i, a in enumerate(self.position_bytes)
+                if self.move_n[a] < _MIN_MOVES or self.jump_n[a] <= _MAX_JUMP_SHARE * self.move_n[a]]
+        if len(keep) != len(self.position_bytes):
+            self.position_bytes = [self.position_bytes[i] for i in keep]
+            self.position_quant = [self.position_quant[i] for i in keep]
+            self.context_bytes = []
+            self.cell_version += 1
 
     def _refresh_context(self) -> None:
         if self.n_obs >= 1000 and self.position_bytes:
@@ -291,6 +323,8 @@ class RamAnalyzer:
         # not at every reload like object tables do.
         strong = (eligible & (self.inc_calm >= 3) & (self.dec_true <= 0.02 * self.inc)
                   & (self.dec <= 0.34 * self.inc))
+        if self.lives_byte is not None and self.n_obs_live >= self.live_warmup:
+            strong &= self.inc_live >= 3
         # Higher digits of a score change rarely; they join a group next to a strong byte
         # as long as they have only ever counted up.
         weak = eligible & (self.inc_calm >= 1) & (self.dec_true == 0)
@@ -379,8 +413,8 @@ class RamAnalyzer:
     # ── Persistence ─────────────────────────────────────────────────────────
 
     _ARRAYS = ("change", "inc", "dec", "dec_true", "inc_calm", "seen", "iv_n", "iv_sum", "iv_sq",
-               "dec_events", "dec_confirmed", "dec_from", "clock", "autonomous")
-    _META = ("n_obs", "changed_total", "position_bytes", "position_quant", "context_bytes",
+               "dec_events", "dec_confirmed", "dec_from", "move_n", "jump_n", "inc_live", "clock", "autonomous")
+    _META = ("n_obs", "n_obs_live", "changed_total", "position_bytes", "position_quant", "context_bytes",
              "objective_groups", "lives_byte", "cells_frozen", "cell_version")
 
     def save(self, directory: str | Path) -> None:
@@ -440,10 +474,14 @@ class EpisodeTracker:
         self._cells: list[set[bytes]] = [set() for _ in range(num_envs)]
         self._since_new = np.zeros(num_envs, np.int64)
         self._version = analyzer.cell_version
+        # Episodes begun before the lives byte was known: nothing ended them at a death,
+        # so they may be past game over (attract mode). They restart once it is known.
+        self._blind = np.zeros(num_envs, bool)
 
     def start(self, env_idx: int, ram: np.ndarray) -> None:
         self._cells[env_idx] = set(self.analyzer.cells(ram))
         self._since_new[env_idx] = 0
+        self._blind[env_idx] = self.analyzer.lives_byte is None
 
     def step(self, prev: np.ndarray, cur: np.ndarray) -> dict:
         a = self.analyzer
@@ -467,7 +505,7 @@ class EpisodeTracker:
             "reward": reward.astype(np.float32),
             "objective": objective,
             "life_lost": life_lost,
-            "stalled": self._since_new >= self.stall_steps,
+            "stalled": (self._since_new >= self.stall_steps) | (self._blind & (a.lives_byte is not None)),
             "new_cell": new_cell,
             "cells": cells,
         }

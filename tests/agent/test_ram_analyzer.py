@@ -8,12 +8,14 @@ SCORE = [0x10, 0x11, 0x12]  # BCD digits, most significant first
 CLOCK = 0x20
 LIVES = 0x30
 ENEMIES = 0x31
+JUMPY = 0x42  # scratch byte that tracks the player but often jumps, like SMB's 0x005
+DEMO = 0x43  # counts up only in attract mode, reached before lives were known
 FLAG = 0x2F  # a status flag that flips 1 -> 0 at every death, like SMB's 0x3EE
 X, PAGE = 0x40, 0x41
 
 
 def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: bool = True,
-            decoy_flag: bool = False):
+            decoy_flag: bool = False, jumpy: bool = False, demo: bool = False):
     """Yield (prev, cur) RAM pairs for a fake game with score, clock, lives, enemies and a 16-bit x."""
     rng = np.random.default_rng(seed)
     ram = np.zeros(2048, np.uint8)
@@ -30,6 +32,8 @@ def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: 
             ram[CLOCK] = (int(ram[CLOCK]) + 1) % 256
         x += 3
         ram[X], ram[PAGE] = x % 256, (x // 256) % 256
+        if jumpy:
+            ram[JUMPY] = (int(ram[JUMPY]) + (int(rng.integers(40, 120)) if rng.random() < 0.25 else 2)) % 256
         if t % 120 == 0:
             score += 1
             ram[SCORE] = [score // 100 % 10, score // 10 % 10, score % 10]
@@ -37,6 +41,8 @@ def _stream(steps: int = 3000, seed: int = 0, blip: bool = False, spike_deaths: 
             ram[ENEMIES] -= 1  # killing an enemy: no reload, no respawn
             if ram[ENEMIES] == 0:
                 ram[ENEMIES] = 9
+        if demo and t < 800 and t % 50 == 0:
+            ram[DEMO] = (int(ram[DEMO]) + 1) % 256
         if decoy_flag:
             phase = t % 400
             if phase == 350:
@@ -179,3 +185,37 @@ def test_flag_that_only_drops_from_one_is_not_lives():
     an.set_positions([X])
     _feed(an, steps=4000, decoy_flag=True)
     assert an.lives_byte == LIVES
+
+
+def test_jumpy_position_byte_is_dropped_and_smooth_one_kept():
+    an = RamAnalyzer(max_envs=1, refresh_every=500)
+    an.set_positions([X, JUMPY])
+    version = an.cell_version
+    _feed(an, steps=3000, jumpy=True)
+    assert an.position_bytes == [X]
+    assert len(an.position_quant) == 1
+    assert an.cell_version > version
+
+
+def test_counts_from_before_lives_were_known_are_discarded():
+    an = RamAnalyzer(max_envs=1, refresh_every=500)
+    an.set_positions([X])
+    _feed(an, steps=4000, demo=True)
+    assert an.lives_byte == LIVES
+    flat = [a for g in an.objective_groups for a in g]
+    assert DEMO not in flat
+    assert SCORE in an.objective_groups
+
+
+def test_episodes_started_before_lives_was_known_restart_once_it_is():
+    an = RamAnalyzer(max_envs=2)
+    an.set_positions([X])
+    tr = EpisodeTracker(an, num_envs=2)
+    ram = np.zeros((2, 2048), np.uint8)
+    for i in range(2):
+        tr.start(i, ram[i])
+    assert not tr.step(ram, ram)["stalled"].any()
+    an.lives_byte = LIVES  # found mid-episode: env states may be past game over
+    assert tr.step(ram, ram)["stalled"].all()
+    tr.start(0, ram[0])
+    assert list(tr.step(ram, ram)["stalled"]) == [False, True]
